@@ -1018,8 +1018,12 @@ public class ToolExecutor {
         if (success && incrementalBuild != null) {
             incrementalBuild.writeCache();
             incrementalBuild = null;
-        } else if (failOnError && IncrementalBuild.needOutputFileRecorder(incrementalBuild)) {
-            incrementalBuild.deleteOutputFilesOfFailure(sourceFiles, isPartialBuild);
+        } else if (IncrementalBuild.needOutputFileRecorder(incrementalBuild)) {
+            if (failOnError) {
+                incrementalBuild.deleteOutputFilesOfFailure(sourceFiles, isPartialBuild);
+            } else {
+                incrementalBuild.writeCacheOfFailure();
+            }
         }
         return success;
     }
@@ -1052,7 +1056,7 @@ public class ToolExecutor {
                 causeOfRebuild = incrementalBuild.removedClasses();
             }
             if (causeOfRebuild == null) {
-                causeOfRebuild = incrementalBuild.addedClasses();
+                causeOfRebuild = incrementalBuild.addedClasses(success);
             }
             if (causeOfRebuild == null) {
                 return success;

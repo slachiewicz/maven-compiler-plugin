@@ -18,12 +18,15 @@
  */
 package org.apache.maven.plugin.compiler.incremental;
 
+import javax.lang.model.SourceVersion;
 import javax.tools.JavaCompiler;
 import javax.tools.JavaFileObject;
 
 import java.lang.constant.ClassDesc;
 import java.util.function.Function;
 
+import com.sun.source.tree.ClassTree;
+import com.sun.source.tree.Tree;
 import com.sun.source.util.JavacTask;
 import com.sun.source.util.TaskEvent;
 import com.sun.source.util.TaskListener;
@@ -71,13 +74,39 @@ final class GeneratedClassRecorder implements TaskListener {
     }
 
     /**
-     * Invoked by {@code javac} after each class generated from a source file, including nested classes.
+     * Records the names of the classes declared in a source file, including nested classes.
+     * They are known even if the compilation fails.
      *
-     * @param event description of the generated class
+     * @param file the source file
+     * @param prefix binary name of the enclosing class followed by {@code '$'}, or an empty string if none
+     * @param declarations the top-level declarations of the file, or the members of a class
+     */
+    private static void addDeclaredClasses(
+            final SourceFile file, final String prefix, final Iterable<? extends Tree> declarations) {
+        for (Tree declaration : declarations) {
+            // The name is not an identifier if it is missing in the source code.
+            if (declaration instanceof ClassTree type && SourceVersion.isIdentifier(type.getSimpleName())) {
+                final String name = prefix + type.getSimpleName();
+                file.addDeclaredClass(name);
+                addDeclaredClasses(file, name + '$', type.getMembers());
+            }
+        }
+    }
+
+    /**
+     * Invoked by {@code javac} after each parsed source file,
+     * and after each class generated from a source file, including nested classes.
+     *
+     * @param event description of the parsed file or generated class
      */
     @Override
     public void finished(final TaskEvent event) {
-        if (event.getKind() == TaskEvent.Kind.GENERATE) {
+        if (event.getKind() == TaskEvent.Kind.PARSE) {
+            final SourceFile file = sources.apply(event.getSourceFile());
+            if (file != null) {
+                addDeclaredClasses(file, "", event.getCompilationUnit().getTypeDecls());
+            }
+        } else if (event.getKind() == TaskEvent.Kind.GENERATE) {
             final SourceFile file = sources.apply(event.getSourceFile());
             if (file != null) {
                 String name =

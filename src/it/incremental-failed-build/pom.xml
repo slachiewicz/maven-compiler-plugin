@@ -51,6 +51,7 @@ under the License.
             def added = new File( main, 'ArrayList.java' )
             def error = new File( main, 'Middle.java' )
             if ( !added.exists() ) {
+                assert !new File( project.basedir, 'target/classes/it/ArrayList.class' ).exists()
                 added.write( 'package it; public class ArrayList&lt;E&gt; {}' )
                 error.write( 'package it; class Middle { int value = ""; }' )
             } else {

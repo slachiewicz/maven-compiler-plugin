@@ -28,6 +28,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.stream.Stream;
 
 import org.apache.maven.api.annotations.Nonnull;
@@ -114,6 +115,13 @@ public final class SourceFile {
      * @see #getOutputFiles()
      */
     private Collection<Path> outputFiles;
+
+    /**
+     * Binary names, without the package, of the classes found in this source file by the parser of the compiler.
+     *
+     * @see #getDeclaredClasses()
+     */
+    private final Set<String> declaredClasses = new LinkedHashSet<>();
 
     /**
      * The fully qualified names of classes compiled from this source file.
@@ -313,6 +321,26 @@ public final class SourceFile {
             outputFiles = Collections.singleton(output); // Slightly more compact than Set.of(…).
         }
         return outputFiles;
+    }
+
+    /**
+     * Declares a class found in this source file by the parser of the compiler.
+     *
+     * @param name binary name of the class, without the package
+     */
+    public void addDeclaredClass(final String name) {
+        declaredClasses.add(name);
+    }
+
+    /**
+     * Returns the binary names, without the package, of the classes declared in this source file.
+     * Contrarily to the output files, they are known even if the compilation failed.
+     *
+     * @return names of the declared classes, or an empty set if this file was not compiled or if the compiler
+     *         does not provide this information
+     */
+    public Set<String> getDeclaredClasses() {
+        return Collections.unmodifiableSet(declaredClasses);
     }
 
     /**

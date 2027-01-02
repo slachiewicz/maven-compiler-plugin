@@ -44,6 +44,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -56,6 +57,7 @@ import org.apache.maven.api.PathType;
 import org.apache.maven.plugin.compiler.AbstractCompilerMojo;
 import org.apache.maven.plugin.compiler.DirectoryHierarchy;
 import org.apache.maven.plugin.compiler.Options;
+import org.apache.maven.plugin.compiler.SourceDirectory;
 import org.apache.maven.plugin.compiler.SourceFile;
 
 /**
@@ -74,7 +76,7 @@ public final class IncrementalBuild {
      *
      * @see #writeCache()
      */
-    private static final long MAGIC_NUMBER = -8163803035240576915L;
+    private static final long MAGIC_NUMBER = -8163803035240576914L;
 
     /**
      * Position in the cache file of the list of dependencies, which is after the magic number,
@@ -176,6 +178,11 @@ public final class IncrementalBuild {
      * It is empty if the {@link RebuildStrategy#DEPENDENCIES} strategy is not used.
      */
     private final List<DependencyState> dependencyStates;
+
+    /**
+     * The elements of {@link #dependencyStates} which are directories, or {@code null} if not yet computed.
+     */
+    private List<Path> dependencyDirectories;
 
     /**
      * Paths of the dependencies which changed since the previous build but have the same API.
@@ -326,7 +333,8 @@ public final class IncrementalBuild {
      *     <li>Last modification time of the source file, in milliseconds since January 1st.</li>
      *     <li>If {@link #OMITTED_OUTPUT_FILE} is unset, dependencies as an array of indexes
      *         to other {@link SourceFile} entries in the cache file,
-     *         followed by the length and the bytes of {@link CachedSourceInfo#constantsHash}.</li>
+     *         followed by the length and the bytes of {@link CachedSourceInfo#constantsHash},
+     *         and by the names and the visibility of {@link CachedSourceInfo#restrictedClasses}.</li>
      *   </ul></li>
      * </ul>
      *
@@ -336,8 +344,28 @@ public final class IncrementalBuild {
      *
      * @throws IOException if an error occurred while writing the cache file
      */
-    @SuppressWarnings({"checkstyle:InnerAssignment", "checkstyle:NeedBraces"})
     public void writeCache() throws IOException {
+        writeCache(true);
+    }
+
+    /**
+     * Saves the list of source files after a compilation which failed but whose class files are kept.
+     * The next build will compile all source files, and will know which class files to delete.
+     *
+     * @throws IOException if an error occurred while writing the cache file
+     */
+    public void writeCacheOfFailure() throws IOException {
+        writeCache(false);
+    }
+
+    /**
+     * Implementation of {@link #writeCache()} and {@link #writeCacheOfFailure()}.
+     *
+     * @param success whether the compilation finished successfully. If {@code false}, then the information
+     *        obtained by reading the class files is omitted because some of these files may be missing
+     */
+    @SuppressWarnings({"checkstyle:InnerAssignment", "checkstyle:NeedBraces"})
+    private void writeCache(final boolean success) throws IOException {
         if (cacheFile == null) {
             return;
         }
@@ -347,7 +375,7 @@ public final class IncrementalBuild {
                 StandardOpenOption.CREATE,
                 StandardOpenOption.TRUNCATE_EXISTING)))) {
             out.writeLong(MAGIC_NUMBER);
-            out.writeBoolean(false); // Modified by `markRebuildStarted()`.
+            out.writeBoolean(!success); // May be modified later by `markRebuildStarted()`.
             out.writeInt(optionsHash);
             writeDependencyStates(out);
             out.writeInt(saveSourceList ? sourceFiles.size() : 0);
@@ -393,16 +421,23 @@ public final class IncrementalBuild {
                      * without annotations).
                      */
                     if (!outputless) {
-                        final SourceFile[] dependencies = graph.dependencies(source);
+                        final SourceFile[] dependencies = success ? graph.dependencies(source) : null;
                         out.writeInt(dependencies != null ? dependencies.length : 0);
                         if (dependencies != null) {
                             for (SourceFile dependency : dependencies) {
                                 out.writeInt(dependency.indexInCacheFile);
                             }
                         }
-                        final byte[] constantsHash = graph.constantsHash();
+                        final byte[] constantsHash =
+                                success ? graph.constantsHash() : DependencyGraphBuilder.NO_CONSTANTS;
                         out.writeByte(constantsHash.length);
                         out.write(constantsHash);
+                        final Map<String, Integer> restrictedClasses = success ? restrictedClasses(source) : Map.of();
+                        out.writeShort(toShortSize(restrictedClasses.keySet()));
+                        for (Map.Entry<String, Integer> entry : restrictedClasses.entrySet()) {
+                            out.writeUTF(entry.getKey());
+                            out.writeByte(entry.getValue());
+                        }
                     }
                     previousParent = sourceFile.getParent();
                 }
@@ -574,6 +609,14 @@ public final class IncrementalBuild {
                         info.dependencies = dependencies;
                     }
                     info.constantsHash = in.readNBytes(in.readUnsignedByte());
+                    final int restricted = Short.toUnsignedInt(in.readShort());
+                    if (restricted != 0) {
+                        info.restrictedClasses = new HashMap<>();
+                        for (int i = 0; i < restricted; i++) {
+                            final String name = in.readUTF();
+                            info.restrictedClasses.put(name, in.readUnsignedByte());
+                        }
+                    }
                 }
                 if (previousBuild.put(srcFile, info) != null) {
                     throw new IOException("Duplicated source file declared in the cache: " + srcFile);
@@ -610,6 +653,7 @@ public final class IncrementalBuild {
         boolean rebuild = false;
         boolean anyChanged = false;
         boolean allChanged = true;
+        boolean replacesDependency = false;
         final var added = new ArrayList<Path>();
         final var addedClasses = new HashSet<String>();
         final var graph = new DependencyGraphResolver(previousBuild);
@@ -645,6 +689,11 @@ public final class IncrementalBuild {
                     anyChanged = true;
                 }
             } else if (!source.ignoreModification) {
+                final SourceDirectory directory = source.directory;
+                replacesDependency |= replacesDependency(
+                        directory.getOutputDirectory(),
+                        List.of(SourceFile.toJavaOutputFile(
+                                directory.getSourceDirectory(), directory.getOutputDirectory(), source.file)));
                 if (showCompilationChanges) {
                     added.add(source.file);
                 }
@@ -655,6 +704,14 @@ public final class IncrementalBuild {
         }
         final boolean hasHiddenClasses = markUsersOf(addedClasses);
         graph.propagateModificationFlags();
+        // Verified after the propagation because a class may also change through its parent.
+        for (final SourceFile source : sourceFiles) {
+            final CachedSourceInfo previous = previousSources.get(source.file);
+            if (previous != null && source.isNewOrModified && !source.ignoreModification && !previous.outputless) {
+                replacesDependency |=
+                        replacesDependency(previous.outputDirectory, previous.getOutputFiles(source.file));
+            }
+        }
         /*
          * The files remaining in `previousBuild` are files that have been removed since the last build.
          * If no file has been removed, then there is no need to rebuild the whole project (added files
@@ -664,7 +721,7 @@ public final class IncrementalBuild {
             if (allChanged) {
                 return causeOfRebuild("all source files changed", false).toString();
             }
-            if (!rebuild && !hasHiddenClasses && !(rebuildOnChange && anyChanged)) {
+            if (!rebuild && !hasHiddenClasses && !replacesDependency && !(rebuildOnChange && anyChanged)) {
                 return incompleteRebuild();
             }
         }
@@ -675,11 +732,17 @@ public final class IncrementalBuild {
          */
         boolean removedConstants = false;
         for (Map.Entry<Path, CachedSourceInfo> removed : previousBuild.entrySet()) {
-            removed.getValue().deleteClassFiles(removed.getKey());
-            removedConstants |= removed.getValue().constantsHash.length != 0;
+            final CachedSourceInfo info = removed.getValue();
+            info.deleteClassFiles(removed.getKey());
+            removedConstants |= info.constantsHash.length != 0;
+            replacesDependency |=
+                    !info.outputless && replacesDependency(info.outputDirectory, info.getOutputFiles(removed.getKey()));
         }
         if (rebuildOnChange && anyChanged) {
             return causeOfRebuild("at least one source file changed", false).toString();
+        }
+        if (replacesDependency) {
+            return causeOfReplacedDependency();
         }
         if (removedConstants) {
             return causeOfRebuild("a source file declaring constants or annotations was removed", false)
@@ -707,6 +770,51 @@ public final class IncrementalBuild {
             }
         }
         return causeOfRebuild.toString();
+    }
+
+    /**
+     * Returns whether a class has the same qualified name as a class of a dependency, in which case it replaces
+     * that class. For example, a test class can replace a main class. The other source files may be impacted
+     * even if they do not name that class, because other classes of the dependency may use it.
+     *
+     * <p>Only the directories are verified, not the JAR files.</p>
+     *
+     * @param outputDirectory the directory where the classes of the source file are written
+     * @param outputFiles the class files generated from a source file
+     * @return whether at least one class replaces a class of a dependency
+     */
+    private boolean replacesDependency(final Path outputDirectory, final Collection<Path> outputFiles) {
+        if (dependencyDirectories == null) {
+            dependencyDirectories = dependencyStates.stream()
+                    .map((state) -> Path.of(state.path()))
+                    .filter(Files::isDirectory)
+                    .distinct()
+                    .toList();
+        }
+        for (Path output : outputFiles) {
+            final var names = new HashSet<String>();
+            addIdentifier(output, names); // Exclude `package-info` and `module-info`.
+            if (names.isEmpty() || !output.startsWith(outputDirectory)) {
+                continue;
+            }
+            final Path relative = outputDirectory.relativize(output);
+            for (Path root : dependencyDirectories) {
+                // In a module source hierarchy, the name of the output directory is the name of the module.
+                if (Files.exists(root.resolve(relative))
+                        || Files.exists(
+                                root.resolve(outputDirectory.getFileName()).resolve(relative))) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * {@return a message saying that a class replaces a class of a dependency}
+     */
+    private String causeOfReplacedDependency() {
+        return causeOfRebuild("a class replaces a class of a dependency", false).toString();
     }
 
     /**
@@ -743,6 +851,7 @@ public final class IncrementalBuild {
             final boolean compareApi)
             throws IOException {
         dependencyStates.clear();
+        dependencyDirectories = null;
         final var previous = new HashMap<List<String>, DependencyState>();
         // Check all directories before reusing fingerprints, even if the provider itself did not change.
         final boolean useApi = compareApi
@@ -1117,14 +1226,17 @@ public final class IncrementalBuild {
 
     /**
      * Checks whether the compiled source files declare new classes which may hide the classes used by other files.
+     * An existing class which is more visible than in the previous build is handled like a new class.
      * The classes having the name of an added file have already been verified by {@link #inputFileTreeChanges()}.
      * This method is for the other classes, which are known only after the compilation.
-     * It should be invoked after the compilation of {@link #getModifiedSources()}.
+     * It should be invoked after the compilation of {@link #getModifiedSources()}, even if it failed,
+     * because the failure may be caused by an unmodified file compiled before the class was added.
      *
+     * @param success whether the compilation succeeded
      * @return {@code null} if the project does not need to be rebuilt, otherwise a message saying why to rebuild
      * @throws IOException if an error occurred while reading a file
      */
-    public String addedClasses() throws IOException {
+    public String addedClasses(final boolean success) throws IOException {
         final Set<Path> previousFiles = previousOutputFiles();
         final var topLevel = new HashSet<String>();
         final var nested = new HashMap<String, Set<String>>(); // Keys are the names of the enclosing classes.
@@ -1133,10 +1245,31 @@ public final class IncrementalBuild {
             if (!previousSources.containsKey(source.file) && !source.ignoreModification) {
                 addIdentifier(source.file, verified);
             }
-            for (Path output : source.getOutputFiles()) {
-                if (previousFiles.contains(output)
-                        || LOCAL_CLASS.matcher(output.getFileName().toString()).find()) {
+            final Path outputDirectory = source.directory.getOutputDirectory();
+            final var outputFiles = new LinkedHashSet<Path>(source.getOutputFiles());
+            if (!success) {
+                // Some classes may not have been generated. Use the names found by the parser.
+                final Path standard = SourceFile.toJavaOutputFile(
+                        source.directory.getSourceDirectory(), outputDirectory, source.file);
+                for (String name : source.getDeclaredClasses()) {
+                    outputFiles.add(standard.resolveSibling(name + SourceFile.CLASS_FILE_SUFFIX));
+                }
+            }
+            for (Path output : outputFiles) {
+                if (LOCAL_CLASS.matcher(output.getFileName().toString()).find()) {
                     continue;
+                }
+                if (previousFiles.contains(output)) {
+                    final CachedSourceInfo previous = previousSources.get(source.file);
+                    final Integer visibility = (previous == null)
+                            ? null
+                            : previous.restrictedClasses.get(
+                                    output.getFileName().toString());
+                    if (visibility == null || Files.notExists(output) || ClassVisibility.of(output) <= visibility) {
+                        continue;
+                    }
+                } else if (replacesDependency(outputDirectory, List.of(output))) {
+                    return causeOfReplacedDependency();
                 }
                 final var names = new HashSet<String>();
                 addIdentifier(output, names);
@@ -1158,8 +1291,7 @@ public final class IncrementalBuild {
         for (Map.Entry<String, Set<String>> entry : nested.entrySet()) {
             if (BytecodeAnalyzer.isSupported()) {
                 // A nested class can be used by its simple name only if it is inherited or imported. The subclasses
-                // have
-                // been compiled with the enclosing class. Only an import on demand may be unknown to the graph.
+                // have been compiled with the enclosing class. Only an import on demand may be unknown to the graph.
                 found |= markUsersOf(Set.of(entry.getKey()), entry.getValue());
             } else {
                 found |= markUsersOf(entry.getValue());
@@ -1169,6 +1301,32 @@ public final class IncrementalBuild {
                 ? causeOfRebuild("an added class may hide another class of the same name", false)
                         .toString()
                 : null;
+    }
+
+    /**
+     * Returns the classes of the given source which are not public, together with their visibility.
+     * The class files are not read if the source was not compiled by this build.
+     *
+     * @param source the source file for which to get the classes
+     * @return names of class files associated to the visibility of the class
+     * @throws IOException if an error occurred while reading a class file
+     */
+    private Map<String, Integer> restrictedClasses(final SourceFile source) throws IOException {
+        final CachedSourceInfo previous = previousSources.get(source.file);
+        if (previous != null && !source.isNewOrModified && !incompleteRebuild) {
+            return previous.restrictedClasses;
+        }
+        final var classes = new HashMap<String, Integer>();
+        for (Path output : source.getOutputFiles()) {
+            final String name = output.getFileName().toString();
+            if (!LOCAL_CLASS.matcher(name).find() && Files.exists(output)) {
+                final int visibility = ClassVisibility.of(output);
+                if (visibility != ClassVisibility.PUBLIC) {
+                    classes.put(name, visibility);
+                }
+            }
+        }
+        return classes;
     }
 
     /**

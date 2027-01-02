@@ -23,6 +23,7 @@ import java.lang.constant.ClassDesc;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Map;
 
 import org.apache.maven.plugin.compiler.SourceFile;
 
@@ -82,6 +83,13 @@ final class CachedSourceInfo {
      * @see DependencyGraphBuilder#constantsHash()
      */
     byte[] constantsHash = DependencyGraphBuilder.NO_CONSTANTS;
+
+    /**
+     * Visibility of the output classes which are not public. Keys are the names of the class files.
+     *
+     * @see ClassVisibility#of(Path)
+     */
+    Map<String, Integer> restrictedClasses = Map.of();
 
     /**
      * Creates new information for the given source and target directories.

@@ -1,0 +1,87 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+Licensed to the Apache Software Foundation (ASF) under one
+or more contributor license agreements.  See the NOTICE file
+distributed with this work for additional information
+regarding copyright ownership.  The ASF licenses this file
+to you under the Apache License, Version 2.0 (the
+"License"); you may not use this file except in compliance
+with the License.  You may obtain a copy of the License at
+
+  http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing,
+software distributed under the License is distributed on an
+"AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+KIND, either express or implied.  See the License for the
+specific language governing permissions and limitations
+under the License.
+-->
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>org.apache.maven.plugins.compiler.it</groupId>
+  <artifactId>incremental-replaced-classes</artifactId>
+  <version>1.0-SNAPSHOT</version>
+  <description>Tests that an incremental build recompiles the files impacted by a second class in a modified file,
+    by a test class which replaces a main class, and by a class which becomes public.</description>
+  <properties>
+    <maven.compiler.release>17</maven.compiler.release>
+  </properties>
+  <build>
+    <plugins>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-compiler-plugin</artifactId>
+        <version>@project.version@</version>
+        <configuration>
+          <!-- Disable annotation processing for avoiding the conservative "rebuild all" default. -->
+          <proc>none</proc>
+          <showCompilationChanges>true</showCompilationChanges>
+        </configuration>
+      </plugin>
+      <plugin>
+        <!-- Called between two compilations. Verifies the previous compilation, then modifies a class. -->
+        <groupId>org.codehaus.gmaven</groupId>
+        <artifactId>groovy-maven-plugin</artifactId>
+        <version>2.1.1</version>
+        <configuration>
+          <source>// Ensure that the modification times differ even on file systems with coarse granularity.
+            Thread.sleep( 2000 )
+            def second = new File( project.basedir, 'src/main/java/it/Second.java' )
+            def testBase = new File( project.basedir, 'src/test/java/it/Base.java' )
+            def testRoot = new File( project.basedir, 'src/test/java/it/Root.java' )
+            def contains = { file, text -&gt;
+                new File( project.basedir, 'target/' + file ).getText( 'ISO-8859-1' ).contains( text )
+            }
+            if ( !second.text.contains( 'ArrayList' ) ) {
+                // The second class hides the class used by `Provider`, which is not modified.
+                // This code is valid only if `Provider` is compiled again.
+                second.write( 'package it; class Second { ArrayList&lt;String&gt; list = new Provider().list(); } class ArrayList&lt;E&gt; {}' )
+            } else if ( testBase.text.contains( 'int value' ) ) {
+                assert contains( 'classes/it/Provider.class', 'it/ArrayList' )
+                // `MiddleTest` uses this class only through `Middle`, which is a main class.
+                testBase.write( testBase.text.replace( 'int value', 'long value' ) )
+            } else if ( testRoot.text.contains( 'int other' ) ) {
+                assert contains( 'test-classes/it/MiddleTest.class', 'java/lang/Long' )
+                // Same as above, but the class which replaces the main class is changed through its parent.
+                testRoot.write( testRoot.text.replace( 'int other', 'double other' ) )
+            } else {
+                // The dependencies between source files are known only since Java 24.
+                assert contains( 'test-classes/it/MiddleTest.class', 'java/lang/Double' ) ||
+                       System.getProperty( 'java.specification.version' ).toDouble() &lt; 24
+                // Now in conflict with `java.util.regex.Pattern`.
+                def pattern = new File( project.basedir, 'src/main/java/other/Pattern.java' )
+                pattern.write( pattern.text.replace( 'class Pattern', 'public class Pattern' ) )
+            }</source>
+        </configuration>
+        <dependencies>
+          <dependency>
+            <groupId>org.codehaus.groovy</groupId>
+            <artifactId>groovy-all</artifactId>
+            <version>2.4.21</version>
+          </dependency>
+        </dependencies>
+      </plugin>
+    </plugins>
+  </build>
+</project>
